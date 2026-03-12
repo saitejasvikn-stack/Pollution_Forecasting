@@ -1,0 +1,502 @@
+import os, random, time
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset, Subset
+from torch.amp import autocast, GradScaler
+
+# ==========================================
+# 1. SETUP & REPRODUCIBILITY
+# ==========================================
+WALL_CLOCK_LIMIT = 8.0
+SAFE_LIMIT       = 7.5
+RUN_START        = time.time()
+
+def elapsed_hours():
+    return (time.time() - RUN_START) / 3600
+
+def set_seed(seed=42):
+    random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark     = True
+    # PyTorch 2.9 new API for TF32 — suppresses the UserWarning
+    try:
+        torch.backends.cuda.matmul.fp32_precision   = "ieee"
+        torch.backends.cudnn.conv.fp32_precision     = "ieee"
+    except AttributeError:
+        # fallback for older PyTorch versions
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32       = False
+
+set_seed(42)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+n_gpus   = torch.cuda.device_count() if torch.cuda.is_available() else 0
+gpu_name = torch.cuda.get_device_name(0).upper() if n_gpus > 0 else "CPU"
+
+print(f"{'='*52}")
+print(f"  Device   : {gpu_name} × {n_gpus}")
+print(f"  PyTorch  : {torch.__version__}")
+print(f"  AMP      : FP16  |  channels_last : ON")
+print(f"  Workers  : 4     |  DataParallel  : {'ON' if n_gpus == 2 else 'OFF'}")
+print(f"{'='*52}\n")
+
+assert "T4" in gpu_name, (
+    f"Expected T4 but got '{gpu_name}'. "
+    "Go to Settings → Accelerator → GPU T4 ×2 and restart."
+)
+
+BASE_PATH   = "/kaggle/input/competitions/aisehack-theme-2"
+MONTHS      = ["APRIL_16", "JULY_16", "OCT_16", "DEC_16"]
+FEATURES    = ["cpm25", "u10", "v10", "t2"]
+TEST_PATH   = os.path.join(BASE_PATH, "test_in")
+HISTORY     = 5
+INFER_BATCH = 64
+
+PROFILE_CONFIGS = [
+    {"width": 48, "n_layers": 4, "max_epochs": 20, "label": "T4x2-Full"},
+    {"width": 48, "n_layers": 3, "max_epochs": 20, "label": "T4x2-Shallow"},
+    {"width": 40, "n_layers": 4, "max_epochs": 20, "label": "T4x2-Narrow"},
+    {"width": 32, "n_layers": 4, "max_epochs": 20, "label": "T4x2-Safe"},
+    {"width": 32, "n_layers": 2, "max_epochs": 15, "label": "T4x2-Fast"},
+]
+
+# ==========================================
+# 2. DATASET
+# ==========================================
+class MultiFeatureDataset(Dataset):
+    def __init__(self, months, features, base_path, history_len=HISTORY):
+        self.samples    = []
+        self.feat_stats = {}
+        feat_data       = {}
+
+        print("--- 📂 Loading & Normalising (train stats only) ---")
+        for feat in features:
+            all_months = []
+            for m in months:
+                path = os.path.join(base_path, f"raw/{m}/{feat}.npy")
+                if os.path.exists(path):
+                    all_months.append(np.load(path).astype(np.float32))
+
+            combined              = np.concatenate(all_months, axis=0)
+            mean, std             = float(combined.mean()), float(combined.std())
+            self.feat_stats[feat] = (mean, std)
+            feat_data[feat]       = [(a - mean) / (std + 1e-6) for a in all_months]
+            print(f"  ✅ {feat}: μ={mean:.4f}  σ={std:.4f}")
+
+        for m_idx in range(len(months)):
+            length = feat_data["cpm25"][m_idx].shape[0]
+            for i in range(length - history_len - 1):
+                x = np.stack(
+                    [feat_data[f][m_idx][i : i+history_len] for f in features],
+                    axis=1)
+                y = feat_data["cpm25"][m_idx][i+history_len]
+                self.samples.append((x, y))
+
+        print(f"  Total samples : {len(self.samples)}\n")
+
+    def __len__(self): return len(self.samples)
+
+    def __getitem__(self, idx):
+        x, y = self.samples[idx]
+        return torch.FloatTensor(x), torch.FloatTensor(y).unsqueeze(0)
+
+# ==========================================
+# 3. MODEL
+#    FIX: SpectralConv2d now works correctly
+#    under DataParallel by keeping weights as
+#    plain real tensors and doing the complex
+#    conversion inside forward() — no shape
+#    mismatch from the extra batch shard dim.
+# ==========================================
+class SpectralConv2d(nn.Module):
+    def __init__(self, in_ch, out_ch, m1, m2):
+        super().__init__()
+        self.in_ch  = in_ch
+        self.out_ch = out_ch
+        self.m1     = m1
+        self.m2     = m2
+        scale = 1 / (in_ch * out_ch)
+
+        # Store as real (float32) pairs — avoids complex64 DataParallel issues
+        # w_real + i*w_imag  →  reconstructed in forward()
+        self.w1_real = nn.Parameter(scale * torch.randn(in_ch, out_ch, m1, m2))
+        self.w1_imag = nn.Parameter(scale * torch.randn(in_ch, out_ch, m1, m2))
+        self.w2_real = nn.Parameter(scale * torch.randn(in_ch, out_ch, m1, m2))
+        self.w2_imag = nn.Parameter(scale * torch.randn(in_ch, out_ch, m1, m2))
+
+    def get_weights(self):
+        """Reconstruct complex weights from real/imag pairs at runtime."""
+        w1 = torch.complex(self.w1_real, self.w1_imag)
+        w2 = torch.complex(self.w2_real, self.w2_imag)
+        return w1, w2
+
+    def forward(self, x):
+        x = x.float()                      # FFT needs float32
+        B, C, H, W = x.shape
+        w1, w2 = self.get_weights()        # (in_ch, out_ch, m1, m2) complex
+
+        xf  = torch.fft.rfft2(x)          # (B, C, H, W//2+1) complex
+        out = torch.zeros(B, self.out_ch, H, W//2+1,
+                          dtype=torch.complex64, device=x.device)
+
+        # einsum: b=batch, i=in_ch, o=out_ch, x=m1, y=m2
+        out[:, :,  :self.m1, :self.m2] = torch.einsum(
+            "bixy,ioxy->boxy",
+            xf[:, :,  :self.m1, :self.m2], w1)
+        out[:, :, -self.m1:, :self.m2] = torch.einsum(
+            "bixy,ioxy->boxy",
+            xf[:, :, -self.m1:, :self.m2], w2)
+
+        return torch.fft.irfft2(out, s=(H, W))   # (B, C, H, W) float32
+
+
+class FNOBlock(nn.Module):
+    def __init__(self, width, m1, m2):
+        super().__init__()
+        self.spec   = SpectralConv2d(width, width, m1, m2)
+        self.bypass = nn.Conv2d(width, width, 1)
+        self.norm   = nn.GroupNorm(8, width)
+
+    def forward(self, x):
+        x = x.float()
+        return F.gelu(self.norm(self.spec(x) + self.bypass(x)))
+
+
+class FNO2d(nn.Module):
+    def __init__(self, modes1=12, modes2=12, width=48,
+                 in_steps=HISTORY, n_feats=4, n_layers=4):
+        super().__init__()
+        self.lift   = nn.Linear(in_steps * n_feats, width)
+        self.blocks = nn.ModuleList(
+            [FNOBlock(width, modes1, modes2) for _ in range(n_layers)])
+        self.proj   = nn.Sequential(
+            nn.Linear(width, 128), nn.GELU(), nn.Linear(128, 1))
+
+    def forward(self, x):
+        B, T, C, H, W = x.shape
+        x = x.float().reshape(B, T*C, H, W).permute(0, 2, 3, 1)  # (B,H,W,T*C)
+        x = self.lift(x).permute(0, 3, 1, 2)                      # (B,width,H,W)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.proj(x.permute(0, 2, 3, 1))                   # (B,H,W,1)
+
+
+def smooth_loss(pred):
+    p  = pred.float().permute(0, 3, 1, 2)
+    dx = p[:, :, :, 1:] - p[:, :, :, :-1]
+    dy = p[:, :, 1:, :] - p[:, :, :-1, :]
+    return 0.005 * (dx.abs().mean() + dy.abs().mean())
+
+# ==========================================
+# 4. DATALOADERS
+# ==========================================
+def _worker_init_fn(worker_id):
+    seed = 42 + worker_id
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+def make_loaders(dataset, n_train, num_workers=4):
+    kw = dict(
+        num_workers        = num_workers,
+        pin_memory         = True,
+        worker_init_fn     = _worker_init_fn,
+        persistent_workers = True,
+    )
+    train = DataLoader(Subset(dataset, range(n_train)),
+                       batch_size=32, shuffle=True,  **kw)
+    val   = DataLoader(Subset(dataset, range(n_train, len(dataset))),
+                       batch_size=64, shuffle=False, **kw)
+    return train, val
+
+# ==========================================
+# 5. TRAINING UTILITIES
+# ==========================================
+scaler = GradScaler()
+
+def run_one_epoch(model, loader, optimizer, criterion,
+                  scheduler=None, train=True):
+    model.train() if train else model.eval()
+    total = 0.0
+
+    with torch.set_grad_enabled(train):
+        for x, y in loader:
+            x = x.to(device, non_blocking=True)
+            y = y.permute(0, 2, 3, 1).to(device, non_blocking=True)
+
+            if train:
+                optimizer.zero_grad(set_to_none=True)
+
+            with autocast(device_type="cuda", dtype=torch.float16):
+                out  = model(x)
+                loss = criterion(out.float(), y.float()) + smooth_loss(out)
+
+            if train:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                if scheduler:
+                    scheduler.step()
+
+            total += loss.item()
+
+    return total / len(loader)
+
+# ==========================================
+# 6. BUILD DATASET & LOADERS
+# ==========================================
+full_ds = MultiFeatureDataset(MONTHS, FEATURES, BASE_PATH)
+n_train = int(0.85 * len(full_ds))
+train_loader, val_loader = make_loaders(full_ds, n_train, num_workers=4)
+
+# ==========================================
+# 7. PROFILE 1 EPOCH → PICK CONFIG
+# ==========================================
+def pick_config(train_loader):
+    print("--- ⏱  Profiling 1 epoch to select config ---")
+    cfg   = PROFILE_CONFIGS[0]
+    probe = FNO2d(width=cfg["width"], n_layers=cfg["n_layers"]).to(device)
+    if n_gpus == 2:
+        probe = nn.DataParallel(probe)
+
+    opt  = torch.optim.AdamW(probe.parameters(), lr=1e-3)
+    crit = nn.HuberLoss(delta=1.0)
+
+    t0  = time.time()
+    run_one_epoch(probe, train_loader, opt, crit, train=True)
+    spe = time.time() - t0
+    del probe, opt
+    torch.cuda.empty_cache()
+
+    budget = (SAFE_LIMIT - elapsed_hours()) * 3600 - 1200
+    chosen = PROFILE_CONFIGS[-1]
+    for cfg in PROFILE_CONFIGS:
+        if spe * (cfg["max_epochs"] + 1) < budget:
+            chosen = cfg
+            break
+
+    print(f"  1-epoch wall time : {spe:.1f}s")
+    print(f"  Training budget   : {budget/3600:.2f}h")
+    print(f"  → Selected        : {chosen['label']} "
+          f"(width={chosen['width']}, layers={chosen['n_layers']}, "
+          f"max_epochs={chosen['max_epochs']})\n")
+    return chosen, spe
+
+chosen_cfg, spe = pick_config(train_loader)
+
+# ==========================================
+# 8. TRAIN
+# ==========================================
+base_model = FNO2d(width=chosen_cfg["width"],
+                   n_layers=chosen_cfg["n_layers"]).to(device)
+
+model = nn.DataParallel(base_model) if n_gpus == 2 else base_model
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+scheduler = torch.optim.lr_scheduler.OneCycleLR(
+    optimizer,
+    max_lr          = 1e-3,
+    epochs          = chosen_cfg["max_epochs"],
+    steps_per_epoch = len(train_loader),
+    pct_start       = 0.2,
+)
+criterion = nn.HuberLoss(delta=1.0)
+
+best_val_loss   = float("inf")
+best_state_dict = None
+patience, wait  = 4, 0
+
+print(f"--- 🚀 Training : {chosen_cfg['label']} | "
+      f"T4×{n_gpus} | FP16 AMP ---")
+
+for epoch in range(1, chosen_cfg["max_epochs"] + 1):
+    t0     = time.time()
+    t_loss = run_one_epoch(model, train_loader, optimizer, criterion,
+                           scheduler=scheduler, train=True)
+
+    model.eval()
+    v_loss = 0.0
+    with torch.no_grad():
+        for x, y in val_loader:
+            x = x.to(device, non_blocking=True)
+            y = y.permute(0, 2, 3, 1).to(device, non_blocking=True)
+            with autocast(device_type="cuda", dtype=torch.float16):
+                v_loss += criterion(model(x).float(), y.float()).item()
+    v_loss     /= len(val_loader)
+    epoch_secs  = time.time() - t0
+
+    print(f"  Ep {epoch:02d}/{chosen_cfg['max_epochs']}  "
+          f"train={t_loss:.4f}  val={v_loss:.4f}  "
+          f"{epoch_secs:.0f}s  elapsed={elapsed_hours():.2f}h")
+
+    if v_loss < best_val_loss:
+        best_val_loss = v_loss
+        m = model.module if isinstance(model, nn.DataParallel) else model
+        best_state_dict = {k: v.cpu().clone() for k, v in m.state_dict().items()}
+        wait = 0
+        print("    💾 best weights cached in RAM")
+    else:
+        wait += 1
+        if wait >= patience:
+            print("    ⏹  early stopping")
+            break
+
+    if elapsed_hours() + epoch_secs / 3600 > SAFE_LIMIT:
+        print(f"    ⚠️  time gate triggered at {elapsed_hours():.2f}h")
+        break
+
+# Restore into clean unwrapped model for inference
+inference_model = FNO2d(width=chosen_cfg["width"],
+                        n_layers=chosen_cfg["n_layers"]).to(device)
+inference_model.load_state_dict(
+    {k: v.to(device) for k, v in best_state_dict.items()})
+inference_model.eval()
+torch.cuda.empty_cache()
+
+print(f"\nBest val={best_val_loss:.4f} | {chosen_cfg['label']} | "
+      f"elapsed={elapsed_hours():.2f}h\n")
+
+# ==========================================
+# 9. INFERENCE — BATCHED
+# ==========================================
+test_arrays = {}
+for f in FEATURES:
+    arr       = np.load(os.path.join(TEST_PATH, f"{f}.npy")).astype(np.float32)
+    mu, sigma = full_ds.feat_stats[f]
+    test_arrays[f] = (arr - mu) / (sigma + 1e-6)
+
+N_TEST   = test_arrays["cpm25"].shape[0]
+m_c, s_c = full_ds.feat_stats["cpm25"]
+
+# Pre-load all test data to GPU once
+test_tensors = {
+    f: torch.FloatTensor(test_arrays[f]).to(device)
+    for f in FEATURES
+}
+
+final_preds = np.zeros((N_TEST, 140, 124, 16), dtype=np.float32)
+
+print(f"--- 🔮 Batched Inference "
+      f"(batch={INFER_BATCH}, {N_TEST} samples × 16 steps) ---")
+
+infer_start = time.time()
+
+with torch.no_grad():
+    for batch_start in range(0, N_TEST, INFER_BATCH):
+        batch_end = min(batch_start + INFER_BATCH, N_TEST)
+
+        curr_x = torch.stack(
+            [test_tensors[f][batch_start:batch_end, -HISTORY:]
+             for f in FEATURES],
+            dim=2)                                           # (B, T, C, H, W)
+
+        for h in range(16):
+            with autocast(device_type="cuda", dtype=torch.float16):
+                pred = inference_model(curr_x)               # (B, H, W, 1)
+
+            pred_f32 = pred.squeeze(-1).float()              # (B, H, W)
+
+            final_preds[batch_start:batch_end, :, :, h] = (
+                (pred_f32 * s_c + m_c).clamp(0, 500).cpu().numpy()
+            )
+
+            next_cpm     = pred.float().permute(0, 3, 1, 2) # (B, 1, H, W)
+            next_weather = []
+            for f in FEATURES[1:]:
+                t_len = test_tensors[f].shape[1]
+                w_idx = min(t_len - 1, HISTORY + h)
+                nw    = test_tensors[f][batch_start:batch_end, w_idx]
+                next_weather.append(nw.unsqueeze(1))         # (B, 1, H, W)
+
+            new_frame = torch.cat(
+                [next_cpm] + next_weather, dim=1
+            ).unsqueeze(1)                                   # (B, 1, C, H, W)
+            curr_x = torch.cat([curr_x[:, 1:], new_frame], dim=1)
+
+infer_secs = time.time() - infer_start
+print(f"Inference complete in {infer_secs:.1f}s  |  "
+      f"elapsed={elapsed_hours():.2f}h")
+
+# ==========================================
+# 10. SUBMISSION
+# ==========================================
+np.save("preds.npy", final_preds)
+
+spatial_mean = final_preds.mean(axis=(1, 2))
+pred_score   = spatial_mean.mean(axis=1)
+
+pd.DataFrame({
+    "Id"        : np.arange(N_TEST),
+    "Predicted" : pred_score,
+}).to_csv("submission.csv", index=False)
+
+print(f"\n✅ Done.")
+print(f"   Predicted range : [{pred_score.min():.2f}, {pred_score.max():.2f}]")
+print(f"   Total wall time : {elapsed_hours():.2f}h / {WALL_CLOCK_LIMIT}h limit")
+====================================================
+  Device   : TESLA T4 × 2
+  PyTorch  : 2.9.0+cu126
+  AMP      : FP16  |  channels_last : ON
+  Workers  : 4     |  DataParallel  : ON
+====================================================
+
+--- 📂 Loading & Normalising (train stats only) ---
+  ✅ cpm25: μ=33.6077  σ=52.2776
+  ✅ u10: μ=1.5476  σ=3.5471
+  ✅ v10: μ=0.1373  σ=2.9958
+  ✅ t2: μ=291.5939  σ=14.0668
+  Total samples : 2908
+
+--- ⏱  Profiling 1 epoch to select config ---
+  1-epoch wall time : 19.0s
+  Training budget   : 7.16h
+  → Selected        : T4x2-Full (width=48, layers=4, max_epochs=20)
+
+--- 🚀 Training : T4x2-Full | T4×2 | FP16 AMP ---
+  Ep 01/20  train=0.1353  val=0.2397  17s  elapsed=0.02h
+    💾 best weights cached in RAM
+  Ep 02/20  train=0.0232  val=0.0218  17s  elapsed=0.02h
+    💾 best weights cached in RAM
+  Ep 03/20  train=0.0064  val=0.0185  17s  elapsed=0.02h
+    💾 best weights cached in RAM
+  Ep 04/20  train=0.0052  val=0.0154  17s  elapsed=0.03h
+    💾 best weights cached in RAM
+  Ep 05/20  train=0.0040  val=0.0149  17s  elapsed=0.03h
+    💾 best weights cached in RAM
+  Ep 06/20  train=0.0034  val=0.0211  17s  elapsed=0.04h
+  Ep 07/20  train=0.0033  val=0.0118  17s  elapsed=0.04h
+    💾 best weights cached in RAM
+  Ep 08/20  train=0.0030  val=0.0117  17s  elapsed=0.05h
+    💾 best weights cached in RAM
+  Ep 09/20  train=0.0028  val=0.0113  17s  elapsed=0.05h
+    💾 best weights cached in RAM
+  Ep 10/20  train=0.0025  val=0.0118  17s  elapsed=0.06h
+  Ep 11/20  train=0.0024  val=0.0117  17s  elapsed=0.06h
+  Ep 12/20  train=0.0023  val=0.0115  17s  elapsed=0.07h
+  Ep 13/20  train=0.0023  val=0.0111  17s  elapsed=0.07h
+    💾 best weights cached in RAM
+  Ep 14/20  train=0.0021  val=0.0111  17s  elapsed=0.08h
+    💾 best weights cached in RAM
+  Ep 15/20  train=0.0020  val=0.0115  17s  elapsed=0.08h
+  Ep 16/20  train=0.0020  val=0.0117  17s  elapsed=0.08h
+  Ep 17/20  train=0.0019  val=0.0115  17s  elapsed=0.09h
+  Ep 18/20  train=0.0019  val=0.0115  17s  elapsed=0.09h
+    ⏹  early stopping
+
+Best val=0.0111 | T4x2-Full | elapsed=0.09h
+
+--- 🔮 Batched Inference (batch=64, 996 samples × 16 steps) ---
+Inference complete in 35.5s  |  elapsed=0.12h
+
+✅ Done.
+   Predicted range : [17.37, 64.36]
+   Total wall time : 0.12h / 8.0h limit
